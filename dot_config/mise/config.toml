@@ -14,6 +14,9 @@ dive = "0.13.1"
 "aqua:boyter/scc" = "4.1.0"
 dust = "1.2.8"
 zoxide = "0.11.0"
+yazi = "26.9.1"
+fd = "10.5.2" # yazi search
+fzf = "0.75.0" # yazi subtree jumps, zoxide zi
 "github:immanuwell/dockerfile-roast" = "1.8.0" # droast
 
 [env]
