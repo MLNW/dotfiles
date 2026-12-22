@@ -5,4 +5,4 @@
 set -eu
 current=$(cat)
 [ -n "$current" ] || current='{}'
-printf '%s' "$current" | jq '.statusLine = {type: "command", command: "~/.claude/statusline.sh", padding: 2}'
+printf '%s' "$current" | jq '.statusLine = {type: "command", command: "~/.claude/statusline.sh", padding: 2, refreshInterval: 60}'

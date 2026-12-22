@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code status line. Needs: bash, jq, awk, git, date.
-# Row 1: <model> <effort> [1m] | ctx x% | cache x% | hh:mm x%~>y% | Day x%~>y% | +a/-r | $cost
-# Row 2: <branch> [@worktree] [#pr]   (omitted outside a git repo)
+# Row 1: <model> <effort> [1m] | ctx x% | idle <time> | cache x% (if low) | hh:mm x%~>y% | Day or hh:mm x%~>y% | $cost | <agent time>
+# Row 2: <branch> [@worktree] [#pr] [+a/-r]   (omitted outside a git repo)
 export LC_NUMERIC=C
 input=$(cat)
 now=$(date +%s)
@@ -36,8 +36,6 @@ eval "$(printf '%s' "$input" | jq -r '
   "h5r="        + (n(.rate_limits.five_hour.resets_at) | @sh) + "\n" +
   "d7="         + (n(.rate_limits.seven_day.used_percentage) | @sh) + "\n" +
   "d7r="        + (n(.rate_limits.seven_day.resets_at) | @sh) + "\n" +
-  "added="      + (n(.cost.total_lines_added) | @sh) + "\n" +
-  "removed="    + (n(.cost.total_lines_removed) | @sh) + "\n" +
   "cost="       + ((.cost.total_cost_usd // 0) | tostring | @sh)
 ' 2>/dev/null)"
 
@@ -82,27 +80,64 @@ append_limit_segment() {  # percent reset_at window_seconds label
 # branch, plus worktree name when in a linked worktree, plus PR number when one is open.
 # Rendered on its own row, so long branch/worktree names cost no width on the metrics row.
 # One rev-parse for all four values; a second call only for the rare detached HEAD.
+# Changed lines are uncommitted ones in tracked files, staged or not.
 git_row() {
-  local rev_parse_output branch git_dir common_git_dir top_level
+  local rev_parse_output branch git_dir common_git_dir top_level changed_lines
   [ -n "$cwd" ] || return
   rev_parse_output=$(git -C "$cwd" rev-parse --abbrev-ref HEAD --absolute-git-dir \
     --path-format=absolute --git-common-dir --show-toplevel 2>/dev/null) || return
   { read -r branch; read -r git_dir; read -r common_git_dir; read -r top_level; } <<< "$rev_parse_output"
   [ "$branch" != HEAD ] || branch=$(git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
   [ "$git_dir" = "$common_git_dir" ] || branch="${branch} ${DIM}@${R}${BLU}$(basename "$top_level")"
-  printf '%s' "${BLU}${branch}${R}${pr:+ ${DIM}#${pr}${R}}"
+  changed_lines=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" diff HEAD --numstat --no-ext-diff 2>/dev/null |
+    awk -v g="$GRN" -v d="$RED" -v r="$R" '{a+=$1; m+=$2} END {if (a+m) printf " %s+%d%s/%s-%d%s", g, a, r, d, m, r}')
+  printf '%s' "${BLU}${branch}${R}${pr:+ ${DIM}#${pr}${R}}${changed_lines}"
 }
 
+# fromjson? skips damaged lines, which some transcripts contain.
 cache_hit_rate() {
   local transcript_path=$1
   [ -f "$transcript_path" ] || return
-  tail -n 200 "$transcript_path" 2>/dev/null | jq -rs '
-    [ .[] | select(.type == "assistant") | .message.usage | select(. != null) ] | last
+  tail -n 200 "$transcript_path" 2>/dev/null | jq -nrR '
+    [ inputs | fromjson? | select(.type == "assistant") | .message.usage | select(. != null) ] | last
     | if . == null then empty
       else (.cache_read_input_tokens // 0) as $r
          | ($r + (.cache_creation_input_tokens // 0) + (.input_tokens // 0)) as $t
          | if $t == 0 then empty else ($r * 100 / $t | floor) end
       end' 2>/dev/null
+}
+
+# Epoch second at which the agent stopped; empty while it works (last entry is a prompt, a tool
+# call or a tool result). Built-in slash commands such as /model do not start a turn, so skip them.
+stopped_at() {
+  local transcript_path=$1
+  [ -f "$transcript_path" ] || return
+  tail -n 200 "$transcript_path" 2>/dev/null | jq -nrR '
+    def text: .message.content | if type == "string" then . else ([.[]? | .text? // empty] | join(" ")) end;
+    [ inputs | fromjson? | select((.type == "assistant" or .type == "user") and .timestamp
+          and .isMeta != true and .isSidechain != true)
+        | select(.type == "assistant" or (text | test("^<(command-name|local-command)") | not)) ] | last
+    | if . == null then empty
+      elif (.type == "assistant" and .message.stop_reason != "tool_use")
+        or (.type == "user" and (text | startswith("[Request interrupted")))
+      then .timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601
+      else empty end' 2>/dev/null
+}
+
+# Seconds the agent worked, summed over finished turns. Reads the whole transcript, so grep first.
+agent_seconds() {
+  local transcript_path=$1
+  [ -f "$transcript_path" ] || return
+  grep -F '"turn_duration"' "$transcript_path" 2>/dev/null | jq -nrR '
+    [ inputs | fromjson? | select(.type == "system" and .subtype == "turn_duration") | .durationMs // 0 ]
+    | add // 0 | . / 1000 | floor' 2>/dev/null
+}
+
+fmt_duration() {
+  local minutes=$(( $1 / 60 ))
+  if   [ "$minutes" -ge 1440 ]; then printf '%dd %dh' $(( minutes / 1440 )) $(( minutes % 1440 / 60 ))
+  elif [ "$minutes" -ge 60 ]; then printf '%dh %dm' $(( minutes / 60 )) $(( minutes % 60 ))
+  else printf '%dm' "$minutes"; fi
 }
 
 out=""
@@ -117,11 +152,21 @@ if [ -n "$model" ]; then
 fi
 [ -n "$ctx" ] && append_segment "${DIM}ctx${R} $(gradient_color "$ctx" 15 25 50)${ctx}%${R}"
 
+# Red from 60 minutes: the 1-hour prompt cache has expired, so the next message costs more.
+if [ -n "$transcript" ]; then
+  stopped=$(stopped_at "$transcript")
+  if [ -n "$stopped" ] && [ $(( now - stopped )) -ge 60 ]; then
+    idle=$(( now - stopped ))
+    append_segment "${DIM}idle${R} $(gradient_color $(( idle / 60 )) 30 45 60)$(fmt_duration "$idle")${R}"
+  fi
+fi
+
 # Cache hit rate of the last API turn: cache_read / all input tokens.
 # Low means the prefix was re-sent at full price (cache invalidated or TTL expired).
+# Hidden from 80%, the normal state.
 if [ -n "$transcript" ]; then
   cache_hit=$(cache_hit_rate "$transcript")
-  if [ -n "$cache_hit" ]; then
+  if [ -n "$cache_hit" ] && [ "$cache_hit" -lt 80 ]; then
     # inverse since high is good
     cache_color=$(gradient_color "$cache_hit" 25 50 80 inverse)
     append_segment "${DIM}cache${R} ${cache_color}${cache_hit}%${R}"
@@ -129,14 +174,18 @@ if [ -n "$transcript" ]; then
 fi
 
 append_limit_segment "$h5" "$h5r" "$FIVE_HOUR_WINDOW_SECONDS" "$([ -n "$h5r" ] && fmt_time "$h5r" '%H:%M')"
-append_limit_segment "$d7" "$d7r" "$SEVEN_DAY_WINDOW_SECONDS" "$([ -n "$d7r" ] && if [ "$(fmt_time "$d7r" '%F')" = "$(fmt_time "$now" '%F')" ]; then fmt_time "$d7r" '%H:%M'; else fmt_time "$d7r" '%a'; fi)"
-
-if [ "${added:-0}" -gt 0 ] || [ "${removed:-0}" -gt 0 ]; then
-  append_segment "${GRN}+${added:-0}${R}/${RED}-${removed:-0}${R}"
-fi
+# Weekly reset: the weekday, or the time once it is less than 24 hours away.
+d7_format='%a'
+[ -n "$d7r" ] && [ $(( d7r - now )) -lt 86400 ] && d7_format='%H:%M'
+append_limit_segment "$d7" "$d7r" "$SEVEN_DAY_WINDOW_SECONDS" "$([ -n "$d7r" ] && fmt_time "$d7r" "$d7_format")"
 
 cost_fmt=$(awk -v c="${cost:-0}" 'BEGIN{printf "%.2f", c}')
 [ "$cost_fmt" != "0.00" ] && append_segment "${GRN}\$${cost_fmt}${R}"
+
+if [ -n "$transcript" ]; then
+  worked=$(agent_seconds "$transcript")
+  [ "${worked:-0}" -ge 60 ] && append_segment "$(fmt_duration "$worked")"
+fi
 
 printf '%s' "$out"
 git=$(git_row)
